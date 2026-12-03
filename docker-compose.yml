@@ -1,0 +1,75 @@
+services:
+  # 1. Containerized Small SQL-Trained Model (XiYanSQL-QwenCoder-3B-2504 GGUF, 1.8 GB, 84.1% Spider)
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    command:
+      - --hf-repo
+      - ${LOCAL_LLM_HF_REPO:-mradermacher/XiYanSQL-QwenCoder-3B-2504-GGUF}
+      - --hf-file
+      - ${LOCAL_LLM_HF_FILE:-XiYanSQL-QwenCoder-3B-2504.Q4_K_M.gguf}
+      - --alias
+      - ${LOCAL_LLM_MODEL:-XiYanSQL-QwenCoder-3B-2504}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - ${LLM_CTX_SIZE:-4096}
+      - --threads
+      - ${LLM_THREADS:-4}
+      - --parallel
+      - "1"
+    ports:
+      - "8080:8080"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+      - llama-cache:/root/.cache/llama.cpp
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+
+  # 2. ClarifySQL FastAPI Backend (Dataset Uploads + Full Analytical SQL + LLM Orchestrator)
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    restart: unless-stopped
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-local}
+      LOCAL_LLM_BASE_URL: http://llm:8080/v1
+      LOCAL_LLM_MODEL: ${LOCAL_LLM_MODEL:-XiYanSQL-QwenCoder-3B-2504}
+      LOCAL_LLM_TIMEOUT: ${LOCAL_LLM_TIMEOUT:-120}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      CLARIFYSQL_UPLOAD_DIR: /app/data/uploads
+      CLARIFYSQL_SPIDER_DIR: /app/data/spider
+    ports:
+      - "8000:8000"
+    volumes:
+      - clarifysql-data:/app/data
+    depends_on:
+      - llm
+
+  # 3. ClarifySQL React Frontend + Nginx Reverse Proxy
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        VITE_API_BASE_URL: ""
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
+        VITE_SUPABASE_PUBLISHABLE_KEY: ${VITE_SUPABASE_PUBLISHABLE_KEY:-}
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - backend
+
+volumes:
+  hf-cache:
+  llama-cache:
+  clarifysql-data:

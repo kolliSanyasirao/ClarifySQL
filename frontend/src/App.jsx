@@ -1,10 +1,13 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import "./App.css";
+import DatasetsManager from "./components/DatasetsManager";
 
-// Vercel: set VITE_API_BASE_URL to your deployed Render backend URL.
-// Local development falls back to the local FastAPI server.
+// Docker / Hugging Face Spaces: set VITE_API_BASE_URL="" for same-origin /api routes.
+// Vercel: set VITE_API_BASE_URL to your deployed backend URL.
+// Local Vite dev falls back to http://127.0.0.1:8000.
+const rawApiBase = import.meta.env.VITE_API_BASE_URL;
 const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000"
+  rawApiBase !== undefined ? rawApiBase : "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
 
 const categories = [
@@ -20,57 +23,98 @@ const categories = [
 
 function App() {
   const [activePage, setActivePage] = useState("Dashboard");
+  const [selectedDatabase, setSelectedDatabase] = useState("");
+  const [datasetsVersion, setDatasetsVersion] = useState(0);
+  const [systemStatus, setSystemStatus] = useState({
+    model: "XiYanSQL-QwenCoder-3B-2504",
+    provider: "local",
+    connected: false,
+    status: "Checking...",
+    uploaded_datasets: 0,
+    spider_datasets: 0,
+  });
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/status`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      setSystemStatus(data);
+    } catch {
+      setSystemStatus((prev) => ({
+        ...prev,
+        connected: false,
+        status: "Backend Offline",
+      }));
+    }
+  }, []);
+
   useEffect(() => {
-  const openExperiment = () => {
+    let active = true;
+    const poll = () => {
+      fetch(`${API_BASE_URL}/api/status`)
+        .then((resp) => (resp.ok ? resp.json() : null))
+        .then((data) => {
+          if (active && data) setSystemStatus(data);
+        })
+        .catch(() => {
+          if (active) {
+            setSystemStatus((prev) => ({
+              ...prev,
+              connected: false,
+              status: "Backend Offline",
+            }));
+          }
+        });
+    };
+    poll();
+    const interval = setInterval(poll, 8000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
+
+  useEffect(() => {
+    const openExperiment = () => setActivePage("Run Experiment");
+    const openResults = () => setActivePage("Results");
+    const openPipeline = () => setActivePage("Pipeline");
+    const openDatasets = () => setActivePage("Datasets");
+
+    window.addEventListener("open-run-experiment", openExperiment);
+    window.addEventListener("open-results", openResults);
+    window.addEventListener("open-pipeline", openPipeline);
+    window.addEventListener("open-datasets", openDatasets);
+
+    return () => {
+      window.removeEventListener("open-run-experiment", openExperiment);
+      window.removeEventListener("open-results", openResults);
+      window.removeEventListener("open-pipeline", openPipeline);
+      window.removeEventListener("open-datasets", openDatasets);
+    };
+  }, []);
+
+  const handleOpenDatasetInChat = (dbId) => {
+    setSelectedDatabase(dbId);
     setActivePage("Run Experiment");
   };
 
-  const openResults = () => {
-    setActivePage("Results");
+  const handleDatasetsChanged = () => {
+    setDatasetsVersion((v) => v + 1);
+    refreshStatus();
   };
 
-  const openPipeline = () => {
-    setActivePage("Pipeline");
-  };
-
-  window.addEventListener(
-    "open-run-experiment",
-    openExperiment
-  );
-
-  window.addEventListener(
-    "open-results",
-    openResults
-  );
-
-  window.addEventListener(
-    "open-pipeline",
-    openPipeline
-  );
-
-  return () => {
-    window.removeEventListener(
-      "open-run-experiment",
-      openExperiment
-    );
-
-    window.removeEventListener(
-      "open-results",
-      openResults
-    );
-
-    window.removeEventListener(
-      "open-pipeline",
-      openPipeline
-    );
-  };
-}, []);
+  const connectionClass = systemStatus.connected
+    ? ""
+    : systemStatus.status === "Loading Model"
+    ? "loading"
+    : "offline";
 
   return (
     <div className="app">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">P</div>
+          <div className="brand-mark">C</div>
           <div>
             <h1>ClarifySQL</h1>
             <span>Adaptive Clarification Engine</span>
@@ -78,7 +122,7 @@ function App() {
         </div>
 
         <nav>
-          {["Dashboard", "Pipeline", "Run Experiment", "Results"].map((item) => (
+          {["Dashboard", "Datasets", "Pipeline", "Run Experiment", "Results"].map((item) => (
             <button
               key={item}
               className={`nav-item ${activePage === item ? "active" : ""}`}
@@ -86,6 +130,7 @@ function App() {
             >
               <span className="nav-icon">
                 {item === "Dashboard" && "⌂"}
+                {item === "Datasets" && "⇪"}
                 {item === "Pipeline" && "◈"}
                 {item === "Run Experiment" && "▶"}
                 {item === "Results" && "▤"}
@@ -99,11 +144,15 @@ function App() {
           <div className="system-status">
             <span className="status-dot"></span>
             <div>
-              <strong>System Ready</strong>
-              <small>Local environment</small>
+              <strong>{systemStatus.status || "Ready"}</strong>
+              <small>
+                {systemStatus.provider === "gemini"
+                  ? "Gemini API"
+                  : "Containerized LLM"}
+              </small>
             </div>
           </div>
-          <div className="version">ClarifySQL v1.0</div>
+          <div className="version">ClarifySQL v2.0</div>
         </div>
       </aside>
 
@@ -115,23 +164,38 @@ function App() {
           </div>
 
           <div className="top-actions">
-            <div className="connection">
+            <div className={`connection ${connectionClass}`} title={systemStatus.detail || ""}>
               <span className="status-dot"></span>
-              Gemini Connected
+              {systemStatus.model || "Small LLM"} · {systemStatus.status || "Ready"}
             </div>
-            <div className="avatar">PR</div>
+            <div className="avatar">CS</div>
           </div>
         </header>
 
-        {activePage === "Dashboard" && <Dashboard />}
+        {activePage === "Dashboard" && <Dashboard systemStatus={systemStatus} />}
+        {activePage === "Datasets" && (
+          <DatasetsManager
+            apiBaseUrl={API_BASE_URL}
+            onSelectForChat={handleOpenDatasetInChat}
+            onDatasetsChanged={handleDatasetsChanged}
+          />
+        )}
         {activePage === "Pipeline" && <Pipeline />}
-        {activePage === "Run Experiment" && <RunExperiment />}
+        {activePage === "Run Experiment" && (
+          <RunExperiment
+            selectedDatabase={selectedDatabase}
+            onSelectDatabase={setSelectedDatabase}
+            datasetsVersion={datasetsVersion}
+            systemStatus={systemStatus}
+            onOpenUpload={() => setActivePage("Datasets")}
+          />
+        )}
         {activePage === "Results" && <Results />}
       </main>
     </div>
   );
 }
-function Dashboard() {
+function Dashboard({ systemStatus }) {
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -249,7 +313,7 @@ function Dashboard() {
                 );
               }}
             >
-              Start Experiment
+              Start SQL Chat
               <span>→</span>
             </button>
 
@@ -257,11 +321,11 @@ function Dashboard() {
               className="ghost-btn"
               onClick={() => {
                 window.dispatchEvent(
-                  new CustomEvent("open-results")
+                  new CustomEvent("open-datasets")
                 );
               }}
             >
-              Explore Results
+              Upload Dataset
             </button>
 
           </div>
@@ -324,7 +388,7 @@ function Dashboard() {
 
           <div className="kpi-top">
             <span className="kpi-label">
-              DATASET
+              DATASETS
             </span>
 
             <div className="kpi-icon">
@@ -333,12 +397,12 @@ function Dashboard() {
           </div>
 
           <strong>
-            SPIDER
+            {systemStatus?.uploaded_datasets || 0} Custom
           </strong>
 
           <span className="kpi-status">
             <i></i>
-            Dataset loaded
+            + {systemStatus?.spider_datasets || 0} SPIDER DBs
           </span>
 
         </div>
@@ -357,12 +421,12 @@ function Dashboard() {
           </div>
 
           <strong>
-            Gemini
+            {(systemStatus?.model || "XiYanSQL-3B").replace("-QwenCoder", "")}
           </strong>
 
           <span className="kpi-status">
             <i></i>
-            API connected
+            {systemStatus?.status || "Ready"} ({systemStatus?.provider || "local"})
           </span>
 
         </div>
@@ -875,12 +939,18 @@ function Pipeline() {
 }
 
 
-function RunExperiment() {
+function RunExperiment({
+  selectedDatabase = "",
+  onSelectDatabase,
+  datasetsVersion = 0,
+  systemStatus,
+  onOpenUpload,
+}) {
   const [messages, setMessages] = useState([
     {
       role: "assistant",
       content:
-        "Hello! I’m ClarifySQL. Ask me a natural-language question about the available databases. I’ll identify the relevant schema, detect ambiguity, ask for clarification when needed, and generate validated SQL.",
+        "Hello! I’m ClarifySQL. Select an uploaded dataset or SPIDER database (or let me auto-detect) and ask any analytical question — including WHERE filters, GROUP BY, HAVING, JOINs, ORDER BY, subqueries, CTEs, and window functions.",
       stage: "JID",
     },
   ]);
@@ -888,64 +958,100 @@ function RunExperiment() {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [analysis, setAnalysis] = useState(null);
-  const [database, setDatabase] = useState("");
+  const [dbCatalog, setDbCatalog] = useState({ uploaded: [], spider: [] });
+  const [activeSchema, setActiveSchema] = useState(null);
+  const database = selectedDatabase;
+
+  const [editingSql, setEditingSql] = useState(false);
+  const [sqlDraft, setSqlDraft] = useState("");
+  const [runningDirectSql, setRunningDirectSql] = useState(false);
+  const [directSqlError, setDirectSqlError] = useState("");
+  const [copiedSql, setCopiedSql] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${API_BASE_URL}/api/databases`)
+      .then((res) => (res.ok ? res.json() : { uploaded: [], spider: [] }))
+      .then((data) => {
+        if (active) {
+          setDbCatalog({
+            uploaded: data.uploaded || [],
+            spider: data.spider || [],
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [datasetsVersion]);
+
+  useEffect(() => {
+    if (!database) {
+      return;
+    }
+    let active = true;
+    fetch(
+      `${API_BASE_URL}/api/datasets/${encodeURIComponent(database)}/schema?preview_rows=0`
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.schema) {
+          setActiveSchema(data.schema);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [database]);
+
+  const handleDatabaseChange = (newDb) => {
+    if (!newDb) setActiveSchema(null);
+    if (onSelectDatabase) onSelectDatabase(newDb);
+  };
 
   const sendMessage = async () => {
     const text = input.trim();
-
     if (!text || sending) return;
 
-    const userMessage = {
-      role: "user",
-      content: text,
-    };
-
-    const updatedMessages = [
-      ...messages,
-      userMessage,
-    ];
+    const userMessage = { role: "user", content: text };
+    const updatedMessages = [...messages, userMessage];
 
     setMessages(updatedMessages);
     setInput("");
     setSending(true);
+    setDirectSqlError("");
+    setEditingSql(false);
 
     try {
-      const response = await fetch(
-        `${API_BASE_URL}/api/chat`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            message: text,
-            history: updatedMessages,
-            database: database || null,
-          }),
-        }
-      );
+      const response = await fetch(`${API_BASE_URL}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: text,
+          history: updatedMessages,
+          database: database || null,
+        }),
+      });
 
       const data = await response.json();
-
       if (!response.ok) {
-        throw new Error(
-          data.detail || "Request failed"
-        );
+        throw new Error(data.detail || "Request failed");
       }
 
       setAnalysis(data);
+      setSqlDraft(data.sql || "");
 
-      if (data.database) {
-        setDatabase(data.database);
+      if (data.database && onSelectDatabase) {
+        onSelectDatabase(data.database);
       }
 
       setMessages((current) => [
         ...current,
         {
           role: "assistant",
-          content:
-            data.message ||
-            "I need more information to continue.",
+          content: data.message || "I need more information to continue.",
           stage: data.stage || "JID",
         },
       ]);
@@ -954,9 +1060,7 @@ function RunExperiment() {
         ...current,
         {
           role: "assistant",
-          content:
-            error.message ||
-            "Unable to connect to ClarifySQL.",
+          content: error.message || "Unable to connect to ClarifySQL.",
           stage: "ERROR",
         },
       ]);
@@ -965,11 +1069,78 @@ function RunExperiment() {
     }
   };
 
+  const runDirectSql = async () => {
+    const targetDb = analysis?.database || database;
+    if (!targetDb || !sqlDraft.trim() || runningDirectSql) return;
+    setRunningDirectSql(true);
+    setDirectSqlError("");
+    try {
+      const resp = await fetch(`${API_BASE_URL}/api/sql/execute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ database: targetDb, sql: sqlDraft }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail || "SQL execution failed");
+      }
+      setAnalysis((prev) => ({
+        ...(prev || {}),
+        stage: "SQL",
+        state: "answerable",
+        database: data.database,
+        dataset_source: data.dataset_source,
+        sql: data.sql,
+        rows: data.rows,
+        columns: data.columns,
+        clauses: data.clauses,
+        truncated: data.truncated,
+        repaired: false,
+      }));
+      setEditingSql(false);
+    } catch (err) {
+      setDirectSqlError(err.message || "Query execution failed.");
+    } finally {
+      setRunningDirectSql(false);
+    }
+  };
+
+  const copySql = async () => {
+    if (!analysis?.sql) return;
+    try {
+      await navigator.clipboard.writeText(analysis.sql);
+      setCopiedSql(true);
+      setTimeout(() => setCopiedSql(false), 1500);
+    } catch {
+      // Clipboard may be unavailable in insecure contexts.
+    }
+  };
+
+  const exportRowsCsv = () => {
+    if (!analysis?.rows?.length) return;
+    const cols = analysis.columns?.length
+      ? analysis.columns
+      : Object.keys(analysis.rows[0]);
+    const escapeCell = (val) => {
+      if (val === null || val === undefined) return "";
+      const s = String(val);
+      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csvLines = [
+      cols.map(escapeCell).join(","),
+      ...analysis.rows.map((r) => cols.map((c) => escapeCell(r[c])).join(",")),
+    ];
+    const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${analysis.database || "query"}_results.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleKeyDown = (event) => {
-    if (
-      event.key === "Enter" &&
-      !event.shiftKey
-    ) {
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       sendMessage();
     }
@@ -979,157 +1150,215 @@ function RunExperiment() {
     setMessages([
       {
         role: "assistant",
-        content:
-          "Conversation cleared. Ask me a new database question.",
+        content: "Conversation cleared. Ask me a new database question.",
         stage: "JID",
       },
     ]);
-
     setAnalysis(null);
-    setDatabase("");
+    setSqlDraft("");
+    setEditingSql(false);
+    setDirectSqlError("");
   };
+
+  // Build helpful example prompts adapted to the selected dataset's schema.
+  const dynamicPrompts = (() => {
+    if (!activeSchema?.tables?.length) {
+      return [
+        "Show me the students",
+        "Count records grouped by category having more than 1 row",
+        "Top 5 items ordered from highest to lowest",
+      ];
+    }
+    const firstTable = activeSchema.tables[0];
+    const tableCols = (activeSchema.columns || []).filter(
+      (c) => c.table === firstTable
+    );
+    const ignoreIdContact = /(^id$|_id$|id$|phone|mobile|contact|tel|zip|pin|code|roll|email|mail)/i;
+    const textCol =
+      tableCols.find(
+        (c) =>
+          String(c.type || "").toUpperCase().includes("TEXT") &&
+          !ignoreIdContact.test(c.column) &&
+          !/^name$/i.test(c.column)
+      )?.column ||
+      tableCols.find(
+        (c) =>
+          String(c.type || "").toUpperCase().includes("TEXT") &&
+          !ignoreIdContact.test(c.column)
+      )?.column;
+    const numCol = tableCols.find(
+      (c) =>
+        /INT|REAL|NUM|FLOAT|DOUBLE/i.test(String(c.type || "")) &&
+        !ignoreIdContact.test(c.column)
+    )?.column;
+
+    const prompts = [`Show first 10 rows of ${firstTable}`];
+    if (textCol && numCol) {
+      prompts.push(
+        `Group ${firstTable} by ${textCol} and show average ${numCol} ordered highest first`
+      );
+      prompts.push(
+        `Count rows per ${textCol} in ${firstTable} having count >= 2`
+      );
+    } else if (textCol) {
+      prompts.push(`Count ${firstTable} grouped by ${textCol}`);
+    } else if (numCol) {
+      prompts.push(`Show top 5 ${firstTable} ordered by ${numCol} descending`);
+    }
+    return prompts;
+  })();
+
+  const resultColumns =
+    analysis?.columns?.length > 0
+      ? analysis.columns
+      : analysis?.rows?.length > 0
+      ? Object.keys(analysis.rows[0])
+      : [];
 
   return (
     <div className="chat-page">
-
       {/* HEADER */}
-
       <section className="chat-header">
-
         <div>
-          <p className="panel-kicker">
-            CLARIFYSQL ASSISTANT
-          </p>
-
-          <h3>
-            Conversational SQL Workspace
-          </h3>
-
+          <p className="panel-kicker">CLARIFYSQL ASSISTANT</p>
+          <h3>Conversational SQL Workspace</h3>
           <p>
-            Ask a natural-language question and
-            ClarifySQL will analyze intent, inspect
-            the schema, resolve ambiguity, generate
-            SQL, and validate the result.
+            Query your uploaded CSV, Excel, SQLite, or SPIDER datasets using
+            natural language. Supports WHERE, GROUP BY, HAVING, JOINs, ORDER BY,
+            subqueries, CTEs, and window functions.
           </p>
         </div>
 
         <div className="chat-header-actions">
-
           <div className="engine-pill">
             <i></i>
-            Gemini Connected
+            {systemStatus?.model || "XiYanSQL-QwenCoder-3B-2504"}
           </div>
 
-          <button
-            className="secondary-btn"
-            onClick={clearChat}
-          >
+          {onOpenUpload && (
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={onOpenUpload}
+            >
+              + Upload Dataset
+            </button>
+          )}
+
+          <button type="button" className="secondary-btn" onClick={clearChat}>
             Clear
           </button>
-
         </div>
-
       </section>
 
+      {/* ACTIVE DATASET TOOLBAR */}
+      <div className="chat-db-toolbar">
+        <label htmlFor="active-db-select">Target Dataset:</label>
+        <select
+          id="active-db-select"
+          className="chat-db-select"
+          value={database}
+          onChange={(e) => handleDatabaseChange(e.target.value)}
+        >
+          <option value="">Auto Detect (Uploaded + SPIDER)</option>
+          {dbCatalog.uploaded.length > 0 && (
+            <optgroup label="Your Uploaded Datasets">
+              {dbCatalog.uploaded.map((ds) => (
+                <option key={ds.db_id} value={ds.db_id}>
+                  {ds.display_name} ({ds.table_count} tables)
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {dbCatalog.spider.length > 0 && (
+            <optgroup label="SPIDER Benchmark Databases">
+              {dbCatalog.spider.map((db) => (
+                <option key={db.db_id} value={db.db_id}>
+                  {db.db_id} ({db.table_count} tables)
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+        {database && (
+          <button
+            type="button"
+            className="ds-btn-ghost"
+            onClick={() => handleDatabaseChange("")}
+          >
+            Unlock
+          </button>
+        )}
+      </div>
+
+      {database && activeSchema && (
+        <div className="chat-schema-strip">
+          <strong>Schema ({activeSchema.db_id}):</strong>
+          <div className="chat-schema-strip-row">
+            {activeSchema.tables.map((t) => {
+              const cols = (activeSchema.columns || [])
+                .filter((c) => c.table === t)
+                .map((c) => c.column);
+              return (
+                <span key={t} className="chat-schema-pill">
+                  <b>{t}</b> ({cols.slice(0, 6).join(", ")}
+                  {cols.length > 6 ? `, +${cols.length - 6}` : ""})
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* WORKSPACE */}
-
       <section className="chat-workspace">
-
         {/* LEFT CHAT */}
-
         <div className="chat-main">
-
           <div className="chat-messages">
-
             {messages.map((message, index) => (
-
-              <div
-                key={index}
-                className={`chat-message ${
-                  message.role
-                }`}
-              >
-
+              <div key={index} className={`chat-message ${message.role}`}>
                 <div className="chat-avatar">
-                  {message.role === "user"
-                    ? "YOU"
-                    : "C"}
+                  {message.role === "user" ? "YOU" : "C"}
                 </div>
 
                 <div className="chat-content">
-
                   <div className="chat-meta">
-
                     <strong>
-                      {message.role === "user"
-                        ? "You"
-                        : "ClarifySQL"}
+                      {message.role === "user" ? "You" : "ClarifySQL"}
                     </strong>
-
-                    <span>
-                      {message.stage}
-                    </span>
-
+                    <span>{message.stage}</span>
                   </div>
 
-                  <div className="chat-bubble">
-                    {message.content}
-                  </div>
-
+                  <div className="chat-bubble">{message.content}</div>
                 </div>
-
               </div>
-
             ))}
 
-
             {sending && (
-
               <div className="chat-message assistant">
-
-                <div className="chat-avatar">
-                  C
-                </div>
-
+                <div className="chat-avatar">C</div>
                 <div className="chat-content">
-
                   <div className="chat-meta">
-                    <strong>
-                      ClarifySQL
-                    </strong>
-
-                    <span>
-                      ANALYZING
-                    </span>
+                    <strong>ClarifySQL</strong>
+                    <span>ANALYZING</span>
                   </div>
-
                   <div className="chat-bubble typing">
                     <span></span>
                     <span></span>
                     <span></span>
                   </div>
-
                 </div>
-
               </div>
-
             )}
-
           </div>
 
-
           {/* INPUT */}
-
           <div className="chat-composer">
-
             <textarea
               value={input}
-              onChange={(event) =>
-                setInput(event.target.value)
-              }
+              onChange={(event) => setInput(event.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Ask a database question..."
+              placeholder="Ask a question (e.g., total sales by region where status = 'shipped' having total > 1000)..."
               rows={2}
               disabled={sending}
             />
@@ -1137,99 +1366,44 @@ function RunExperiment() {
             <button
               className="send-button"
               onClick={sendMessage}
-              disabled={
-                sending || !input.trim()
-              }
+              disabled={sending || !input.trim()}
             >
               {sending ? "..." : "Send →"}
             </button>
-
           </div>
-
 
           {/* EXAMPLES */}
-
           <div className="example-prompts">
-
             <span>Try:</span>
-
-            <button
-              onClick={() =>
-                setInput(
-                  "Show me the students"
-                )
-              }
-            >
-              Show me the students
-            </button>
-
-            <button
-              onClick={() =>
-                setInput(
-                  "What is the average age of students?"
-                )
-              }
-            >
-              Average age of students
-            </button>
-
-            <button
-              onClick={() =>
-                setInput(
-                  "List the student details"
-                )
-              }
-            >
-              List student details
-            </button>
-
+            {dynamicPrompts.map((promptText, idx) => (
+              <button key={idx} onClick={() => setInput(promptText)}>
+                {promptText}
+              </button>
+            ))}
           </div>
-
         </div>
 
-
         {/* RIGHT ANALYSIS PANEL */}
-
         <aside className="chat-analysis">
-
           <div className="analysis-header">
-
-            <p className="panel-kicker">
-              CLARIFYSQL PIPELINE
-            </p>
-
-            <h4>
-              Query Analysis
-            </h4>
-
+            <p className="panel-kicker">CLARIFYSQL PIPELINE</p>
+            <h4>Query Analysis</h4>
           </div>
-
 
           {/* DATABASE */}
-
           <div className="analysis-db">
-
-            <span>
-              SELECTED DATABASE
-            </span>
-
-            <strong>
-              {analysis?.database ||
-                database ||
-                "Auto Detect"}
-            </strong>
-
+            <span>SELECTED DATABASE</span>
+            <strong>{analysis?.database || database || "Auto Detect"}</strong>
             <small>
-              SPIDER schema search
+              {analysis?.dataset_source === "uploaded" ||
+              (database && database.startsWith("user_"))
+                ? "User-uploaded SQLite dataset"
+                : "SPIDER & Uploaded schema search"}
             </small>
-
           </div>
 
-
           {/* PIPELINE */}
-
           <div className="analysis-steps">
-
             <AnalysisStep
               number="01"
               title="JID"
@@ -1241,7 +1415,6 @@ function RunExperiment() {
                 analysis?.stage === "SQL"
               }
             />
-
             <AnalysisStep
               number="02"
               title="SCG"
@@ -1252,110 +1425,147 @@ function RunExperiment() {
                 analysis?.stage === "SQL"
               }
             />
-
             <AnalysisStep
               number="03"
               title="POLICY"
               text="Clarification decision"
               active={
-                analysis?.stage === "CLARIFY" ||
-                analysis?.stage === "SQL"
+                analysis?.stage === "CLARIFY" || analysis?.stage === "SQL"
               }
             />
-
             <AnalysisStep
               number="04"
               title="BRT"
               text="Dialogue context"
-              active={
-                analysis?.stage === "SQL"
-              }
+              active={analysis?.stage === "SQL"}
             />
-
             <AnalysisStep
               number="05"
               title="SQL"
               text="Generate & validate"
-              active={
-                analysis?.stage === "SQL"
-              }
+              active={analysis?.stage === "SQL"}
             />
-
           </div>
 
-
-          {/* SQL */}
-
+          {/* SQL + CLAUSE BADGES */}
           {analysis?.sql && (
-
             <div className="analysis-sql">
-
-              <div className="sql-title">
-                VALIDATED SQL
+              <div className="sql-title-row">
+                <div className="sql-title">VALIDATED SQL</div>
+                <div className="sql-mini-actions">
+                  <button
+                    type="button"
+                    className="sql-mini-btn"
+                    onClick={copySql}
+                  >
+                    {copiedSql ? "Copied" : "Copy"}
+                  </button>
+                  <button
+                    type="button"
+                    className="sql-mini-btn"
+                    onClick={() => {
+                      setSqlDraft(analysis.sql);
+                      setEditingSql((v) => !v);
+                      setDirectSqlError("");
+                    }}
+                  >
+                    {editingSql ? "Close" : "Edit & Run"}
+                  </button>
+                </div>
               </div>
 
-              <pre>
-                {analysis.sql}
-              </pre>
+              {(analysis.clauses?.length > 0 || analysis.repaired) && (
+                <div className="sql-clause-badges">
+                  {(analysis.clauses || []).map((clause) => (
+                    <span key={clause} className="sql-clause-badge">
+                      {clause}
+                    </span>
+                  ))}
+                  {analysis.repaired && (
+                    <span className="sql-clause-badge repaired">
+                      AUTO-REPAIRED
+                    </span>
+                  )}
+                </div>
+              )}
 
+              {editingSql ? (
+                <div className="sql-editor-box">
+                  <textarea
+                    rows={5}
+                    value={sqlDraft}
+                    onChange={(e) => setSqlDraft(e.target.value)}
+                  />
+                  {directSqlError && (
+                    <div className="ds-alert error">{directSqlError}</div>
+                  )}
+                  <button
+                    type="button"
+                    className="ds-btn-primary"
+                    onClick={runDirectSql}
+                    disabled={runningDirectSql}
+                  >
+                    {runningDirectSql ? "Running..." : "Execute SQL ▶"}
+                  </button>
+                </div>
+              ) : (
+                <pre>{analysis.sql}</pre>
+              )}
             </div>
-
           )}
 
-
-          {/* RESULT */}
-
+          {/* RESULT TABLE */}
           {analysis?.rows && (
-
             <div className="analysis-result">
-
-              <div className="sql-title">
-                DATABASE RESULT
+              <div className="sql-title-row">
+                <div className="sql-title">DATABASE RESULT</div>
+                {analysis.rows.length > 0 && (
+                  <button
+                    type="button"
+                    className="sql-mini-btn"
+                    onClick={exportRowsCsv}
+                  >
+                    ↓ CSV
+                  </button>
+                )}
               </div>
 
               <div className="result-count">
                 {analysis.rows.length} row
-                {analysis.rows.length !== 1
-                  ? "s"
-                  : ""}
+                {analysis.rows.length !== 1 ? "s" : ""}
+                {analysis.truncated ? " (truncated to 500)" : ""}
               </div>
 
-              <div className="result-preview">
-
-                {analysis.rows
-                  .slice(0, 5)
-                  .map((row, index) => (
-
-                    <div
-                      key={index}
-                      className="result-row"
-                    >
-
-                      {Object.entries(row).map(
-                        ([key, value]) => (
-
-                          <span key={key}>
-                            <b>{key}</b>
-                            {String(value)}
-                          </span>
-
-                        )
-                      )}
-
-                    </div>
-
-                  ))}
-
-              </div>
-
+              {analysis.rows.length > 0 && (
+                <div className="sql-table-scroll">
+                  <table className="sql-result-table">
+                    <thead>
+                      <tr>
+                        {resultColumns.map((col) => (
+                          <th key={col}>{col}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analysis.rows.slice(0, 100).map((row, idx) => (
+                        <tr key={idx}>
+                          {resultColumns.map((col) => (
+                            <td key={col}>
+                              {row[col] === null || row[col] === undefined
+                                ? "NULL"
+                                : String(row[col])}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
-
           )}
-
         </aside>
-
       </section>
-
     </div>
   );
 }

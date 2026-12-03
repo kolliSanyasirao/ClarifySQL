@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+__pycache__
+**/__pycache__
+*.pyc
+*.log
+.env
+.vscode
+data
+frontend/node_modules
+frontend/dist
+test
+src

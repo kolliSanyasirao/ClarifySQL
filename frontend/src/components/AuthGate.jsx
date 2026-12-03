@@ -1,6 +1,5 @@
-
 import { useEffect, useState } from "react";
-import { supabase } from "../lib/supabase";
+import { isSupabaseConfigured, supabase } from "../lib/supabase";
 import SplashScreen from "./SplashScreen";
 import Login from "./Login";
 import Signup from "./Signup";
@@ -9,13 +8,20 @@ import "./Auth.css";
 export default function AuthGate({ children }) {
   const [showSplash, setShowSplash] = useState(true);
   const [session, setSession] = useState(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [page, setPage] = useState("login");
 
   useEffect(() => {
-    const splashTimer = setTimeout(() => {
-      setShowSplash(false);
-    }, 3000);
+    const splashTimer = setTimeout(
+      () => {
+        setShowSplash(false);
+      },
+      isSupabaseConfigured ? 3000 : 1400
+    );
+
+    if (!isSupabaseConfigured || !supabase) {
+      return () => clearTimeout(splashTimer);
+    }
 
     supabase.auth.getSession().then(({ data, error }) => {
       if (error) {
@@ -43,6 +49,10 @@ export default function AuthGate({ children }) {
     return <SplashScreen />;
   }
 
+  if (!isSupabaseConfigured || !supabase) {
+    return <>{children}</>;
+  }
+
   if (!session) {
     return page === "signup" ? (
       <Signup onLogin={() => setPage("login")} />
@@ -55,9 +65,7 @@ export default function AuthGate({ children }) {
     <>
       <div className="auth-session-bar">
         <span>{session.user.email}</span>
-        <button onClick={() => supabase.auth.signOut()}>
-          Sign Out
-        </button>
+        <button onClick={() => supabase.auth.signOut()}>Sign Out</button>
       </div>
 
       {children}
