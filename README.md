@@ -26,9 +26,10 @@ ClarifySQL is a conversational Text-to-SQL platform that inspects real SQLite sc
    - Enforces read-only safety via `sqlglot` AST validation, SQLite read-only URI mode, `PRAGMA query_only = ON`, disabled double-quoted string fallback (`SQLITE_DBCONFIG_DQS_DML`), and a 5-second query timeout.
    - Displays **SQL Clause Badges**, runs **1-shot automatic SQL self-repair** on SQLite errors, and supports inline **Edit & Run SQL**, **Copy SQL**, and **CSV export**.
 
-3. **Containerized ~1.8 GB SQL-Trained Model (`XiYanSQL-QwenCoder-3B-2504`)**
+3. **Containerized ~1.8 GB SQL-Trained Model (`XiYanSQL-QwenCoder-3B-2504`) + Local Model Switcher**
    - Runs **`mradermacher/XiYanSQL-QwenCoder-3B-2504-GGUF`** (`Q4_K_M`, **1.80 GB**) inside a `llama.cpp` container using **official M-Schema formatting** (84.1% Spider / 55.1% BIRD accuracy — zero paid API needed).
-   - Paired with a deterministic schema-grounded **JID / SCG / BRT clarification engine** that asks concrete schema-aware clarifications when a question is vague and never loops after you answer.
+   - **Interactive Conversational UX**: Explains the database in plain English (*"explain this database"*), narrates SQL results with dataset context and percentages, provides **clickable next-step follow-up buttons** (e.g., *"List all details of these 18 people"*, *"Group by Branch_Stream"*), and remembers filter context when you simply reply `"yes"`.
+   - **Built-in Local Model Switcher**: Click the top-right model status badge anytime to auto-discover and switch between the bundled Docker model, host **Ollama** (`:11434`), **LM Studio** (`:1234`), or any custom local OpenAI-compatible server without restarting Docker.
    - Ready for both **local/VPS Docker Compose** and **free 16 GB RAM Hugging Face Spaces** deployment (plus optional Gemini API fallback via `.env`).
 
 ---
@@ -122,9 +123,40 @@ Select your dataset from **Target Dataset** in **Run Experiment** and try prompt
 | **Multi-Table Join** | *"Show total shipped order amount by customer region using a join, ordered highest first"* | `SELECT`, `JOIN`, `WHERE`, `GROUP BY`, `AGGREGATE`, `ORDER BY` |
 | **Clarification → Follow-up** | Turn 1: *"Show me the student details"* → Turn 2: *"Name, Branch_Stream and Overall_CGPA for top 5 highest CGPA"* | `CLARIFY` → `BRT` → `SQL` |
 
-### 3. Inspect, Edit, and Export Results
-- The **Query Analysis** panel shows each stage (**JID → SCG → POLICY → BRT → SQL**), detected **SQL Clause Badges**, the validated SQL query, and a scrollable results table.
-- Click **Copy** to copy SQL, **Edit & Run** to tweak and execute any read-only SQL query directly, or **↓ CSV** to export query results.
+### 3. Interactive Follow-Ups, Inspect, Edit, and Export Results
+- Ask **"explain this database"** anytime for a plain-English summary (tables, row counts, top categories, numeric min/avg/max) with starter exploration buttons.
+- Every query reply explains the answer in plain English and offers **clickable `→` follow-up pills** (e.g., *"List all details of these 18 people"*, *"Group these 18 people by Branch_Stream"*). You can click a pill or simply reply **"yes"** / **"list them"**.
+- Expand **View SQL query** inside chat, or inspect the right-hand **Query Analysis** panel for pipeline stages (**JID → SCG → POLICY → BRT → SQL**), **SQL Clause Badges**, **Copy**, **Edit & Run**, and **↓ CSV** export.
+
+---
+
+## Switching to Your Own Local Models
+
+You can switch ClarifySQL to any local model you already have installed — no code changes required.
+
+### Option 1: Switch Directly Inside the UI (Instant, No Restart)
+1. Click the **model status badge** in the top-right corner (e.g., **`XiYanSQL-QwenCoder-3B-2504 · Ready ▾`**).
+2. ClarifySQL automatically scans and lists reachable local models from:
+   - The bundled Docker `llama.cpp` server (`http://llm:8080/v1`)
+   - **Ollama** running on your machine (`http://host.docker.internal:11434/v1`)
+   - **LM Studio** running on your machine (`http://host.docker.internal:1234/v1`)
+3. Click **Use Model** on any detected model, or enter any custom OpenAI-compatible server URL + click **Scan URL** / **Connect**.
+4. Your selection is saved across restarts (`data/llm_settings.json`). Click **Reset Default** anytime to switch back to `XiYanSQL-QwenCoder-3B-2504`.
+
+### Option 2: Switch the Bundled Docker GGUF Model (`.env`)
+Edit `.env` to download and run any Hugging Face GGUF model inside the `llm` container:
+```env
+LOCAL_LLM_HF_REPO=Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF
+LOCAL_LLM_HF_FILE=qwen2.5-coder-1.5b-instruct-q4_k_m.gguf
+LOCAL_LLM_MODEL=Qwen2.5-Coder-1.5B-Instruct
+```
+Then apply:
+```bash
+docker compose up -d llm backend
+```
+
+### Option 3: Use a Pre-Downloaded `.gguf` File from Disk
+Place your `.gguf` file in a local `models/` folder, mount `./models:/models:ro` on the `llm` service in `docker-compose.yml`, and replace `--hf-repo` / `--hf-file` with `--model /models/<your-model>.gguf`.
 
 ---
 
@@ -193,8 +225,11 @@ python3 scripts/download_spider.py
 | `POST` | `/api/datasets/upload` | Uploads CSV (single/multi), `.xlsx`, `.sqlite`/`.db`, or `.sql` dataset |
 | `GET` | `/api/datasets/{db_id}/schema` | Full schema, inferred types, PKs, FKs, row counts, and sample preview rows |
 | `DELETE` | `/api/datasets/{db_id}` | Deletes a user-uploaded dataset |
-| `POST` | `/api/chat` | Conversational clarification + M-Schema SQL generation + safe execution |
+| `POST` | `/api/chat` | Conversational overview, clarification, M-Schema SQL generation, narration & follow-ups |
 | `POST` | `/api/sql/execute` | Validates and executes a read-only analytical SQL query directly |
+| `GET` | `/api/models` | Auto-discovers available local models (Docker `llama.cpp`, Ollama, LM Studio, custom URL) |
+| `POST` | `/api/models/select` | Switches active model/endpoint at runtime (persisted across restarts) |
+| `POST` | `/api/models/reset` | Resets active model back to `.env` default (`XiYanSQL-QwenCoder-3B-2504`) |
 
 ---
 
@@ -206,13 +241,14 @@ ClarifySQL/
 │   ├── app.py                   # FastAPI server, routes, and static SPA serving
 │   ├── dataset_manager.py       # CSV/XLSX/SQLite/SQL upload & schema introspection
 │   ├── clarification_engine.py  # Schema-grounded JID/SCG/BRT + official M-Schema
+│   ├── response_narrator.py     # Plain-English DB overview, result narrator & follow-ups
 │   ├── sql_engine.py            # Full-clause analytical SQL validator & read-only executor
-│   ├── llm_client.py            # llama.cpp XiYanSQL client + 1-shot SQL self-repair
+│   ├── llm_client.py            # llama.cpp/Ollama/LM Studio client, model discovery & repair
 │   └── requirements.txt         # Lean backend production dependencies
 ├── frontend/
 │   └── src/
-│       ├── App.jsx              # Workspace UI, live model status, SQL chat & table
-│       └── components/          # DatasetsManager, AuthGate, Login, Signup, SplashScreen
+│       ├── App.jsx              # Workspace UI, interactive SQL chat & result table
+│       └── components/          # DatasetsManager, ModelSwitcherModal, AuthGate, Login, Signup
 ├── docker/
 │   ├── nginx.conf               # Nginx reverse proxy (55 MB upload limit, 180s timeout)
 │   └── start_hf.sh              # Single-container launcher (llama-server + uvicorn)

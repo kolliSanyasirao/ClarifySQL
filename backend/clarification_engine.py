@@ -57,6 +57,18 @@ BOTH_OR_MULTI_RE = re.compile(
     re.IGNORECASE,
 )
 
+AFFIRMATIVE_REPLY_RE = re.compile(
+    r"^(yes|yeah|yep|yup|sure|ok|okay|please|go\s+ahead|do\s+it|list\s+them|"
+    r"show\s+them|show\s+(me\s+)?(all\s+)?(their|those|these)\s+details|"
+    r"yes[,\s]+(please|list|show).*)$",
+    re.IGNORECASE,
+)
+
+PRONOUN_FOLLOWUP_RE = re.compile(
+    r"\b(them|these|those|their|among\s+them|of\s+them|those\s+\d+|these\s+\d+)\b",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class ClarificationDecision:
@@ -172,7 +184,9 @@ def _extract_prior_clarification_context(
 
     stage = str(last_msg.get("stage") or "").upper()
     assistant_text = str(last_msg.get("content") or "").strip()
-    is_clarify = stage == "CLARIFY" or assistant_text.endswith("?")
+    is_clarify = stage == "CLARIFY" or (
+        not stage and not last_msg.get("sql") and assistant_text.endswith("?")
+    )
     if not is_clarify:
         return None, None
 
@@ -236,6 +250,48 @@ def analyze_intent_and_clarification(
             evidence=evidence,
             used_brt=True,
         )
+
+    # 1b. Conversational Follow-up Carry-over (e.g., user replies "yes", "list them",
+    # or "group them by Branch_Stream" right after an assistant SQL result).
+    cleaned_hist = [
+        m for m in history if isinstance(m, dict) and m.get("content")
+    ]
+    if cleaned_hist and str(cleaned_hist[-1].get("content", "")).strip() == user_message.strip():
+        cleaned_hist = cleaned_hist[:-1]
+
+    if cleaned_hist and cleaned_hist[-1].get("role") == "assistant":
+        prev_assistant = cleaned_hist[-1]
+        prev_sql = prev_assistant.get("sql")
+        prev_followups = prev_assistant.get("followups") or []
+
+        if prev_sql and AFFIRMATIVE_REPLY_RE.match(user_message.strip()):
+            # User accepted our primary suggested follow-up (e.g. "yes" -> list all details of those 18 people)
+            if prev_followups and isinstance(prev_followups[0], dict) and prev_followups[0].get("prompt"):
+                accepted_prompt = str(prev_followups[0]["prompt"])
+                return ClarificationDecision(
+                    should_clarify=False,
+                    reason="User accepted the suggested follow-up action.",
+                    clarification_question=None,
+                    refined_question=accepted_prompt,
+                    evidence=(
+                        f"{base_evidence} Previous SQL was: {prev_sql}. "
+                        "Keep the same WHERE filter from the previous SQL and return the full requested details."
+                    ),
+                    used_brt=True,
+                )
+
+        if prev_sql and PRONOUN_FOLLOWUP_RE.search(user_message):
+            return ClarificationDecision(
+                should_clarify=False,
+                reason="Carried forward filter context from the previous SQL query.",
+                clarification_question=None,
+                refined_question=user_message,
+                evidence=(
+                    f"{base_evidence} The user is referring to the same subset from the previous SQL: {prev_sql}. "
+                    "Preserve the exact WHERE filter from the previous SQL while answering the new request."
+                ),
+                used_brt=True,
+            )
 
     # 2. Gather recent user context for follow-up queries (non-clarification multi-turn)
     norm_msg = _normalize_text(user_message)

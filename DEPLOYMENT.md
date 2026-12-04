@@ -25,7 +25,9 @@ ClarifySQL now ships with:
    - **Backend API docs**: http://localhost:8000/docs
    - **Local Model Server**: http://localhost:8080/health
 
-   > First startup downloads the GGUF model (~2.0 GB for 3B or ~1.0 GB for 1.5B) into the persistent `hf-cache` Docker volume. Subsequent starts boot in seconds.
+   > First startup downloads the GGUF model (~1.8 GB) into the persistent `hf-cache` Docker volume. Subsequent starts boot in seconds.
+   >
+   > **Using your own local models (Ollama / LM Studio / custom server):** Click the top-right model status badge in http://localhost:3000 to scan and switch to any model running on your host (`http://host.docker.internal:11434/v1` for Ollama or `:1234/v1` for LM Studio) without restarting Docker.
 
 ---
 

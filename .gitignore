@@ -17,11 +17,13 @@ frontend/dist/
 .vscode/combined_data_all/
 .vscode/spider_data.zip
 
-# Generated outputs & uploaded datasets
+# Generated outputs, uploaded datasets & local model files
 .vscode/web-runs/
 .vscode/output*/
 data/uploads/
 data/spider/
+data/llm_settings.json
+models/*.gguf
 
 # Logs
 *.log

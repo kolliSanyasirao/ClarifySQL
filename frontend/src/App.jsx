@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import "./App.css";
 import DatasetsManager from "./components/DatasetsManager";
+import ModelSwitcherModal from "./components/ModelSwitcherModal";
 
 // Docker / Hugging Face Spaces: set VITE_API_BASE_URL="" for same-origin /api routes.
 // Vercel: set VITE_API_BASE_URL to your deployed backend URL.
@@ -25,6 +26,7 @@ function App() {
   const [activePage, setActivePage] = useState("Dashboard");
   const [selectedDatabase, setSelectedDatabase] = useState("");
   const [datasetsVersion, setDatasetsVersion] = useState(0);
+  const [showModelModal, setShowModelModal] = useState(false);
   const [systemStatus, setSystemStatus] = useState({
     model: "XiYanSQL-QwenCoder-3B-2504",
     provider: "local",
@@ -164,13 +166,26 @@ function App() {
           </div>
 
           <div className="top-actions">
-            <div className={`connection ${connectionClass}`} title={systemStatus.detail || ""}>
+            <button
+              type="button"
+              className={`connection connection-btn ${connectionClass}`}
+              title={`${systemStatus.detail || ""} — Click to switch local model`}
+              onClick={() => setShowModelModal(true)}
+            >
               <span className="status-dot"></span>
-              {systemStatus.model || "Small LLM"} · {systemStatus.status || "Ready"}
-            </div>
+              {systemStatus.model || "Small LLM"} · {systemStatus.status || "Ready"} ▾
+            </button>
             <div className="avatar">CS</div>
           </div>
         </header>
+
+        {showModelModal && (
+          <ModelSwitcherModal
+            apiBaseUrl={API_BASE_URL}
+            onClose={() => setShowModelModal(false)}
+            onModelChanged={refreshStatus}
+          />
+        )}
 
         {activePage === "Dashboard" && <Dashboard systemStatus={systemStatus} />}
         {activePage === "Datasets" && (
@@ -1011,15 +1026,18 @@ function RunExperiment({
     if (onSelectDatabase) onSelectDatabase(newDb);
   };
 
-  const sendMessage = async () => {
-    const text = input.trim();
+  const sendMessage = async (overrideText) => {
+    const rawText = typeof overrideText === "string" ? overrideText : input;
+    const text = rawText.trim();
     if (!text || sending) return;
 
     const userMessage = { role: "user", content: text };
     const updatedMessages = [...messages, userMessage];
 
     setMessages(updatedMessages);
-    setInput("");
+    if (typeof overrideText !== "string") {
+      setInput("");
+    }
     setSending(true);
     setDirectSqlError("");
     setEditingSql(false);
@@ -1053,6 +1071,11 @@ function RunExperiment({
           role: "assistant",
           content: data.message || "I need more information to continue.",
           stage: data.stage || "JID",
+          sql: data.sql || null,
+          rows: data.rows || null,
+          columns: data.columns || [],
+          clauses: data.clauses || [],
+          followups: data.followups || [],
         },
       ]);
     } catch (error) {
@@ -1192,7 +1215,7 @@ function RunExperiment({
         !ignoreIdContact.test(c.column)
     )?.column;
 
-    const prompts = [`Show first 10 rows of ${firstTable}`];
+    const prompts = ["Explain this database", `Show first 10 rows of ${firstTable}`];
     if (textCol && numCol) {
       prompts.push(
         `Group ${firstTable} by ${textCol} and show average ${numCol} ordered highest first`
@@ -1329,7 +1352,81 @@ function RunExperiment({
                     <span>{message.stage}</span>
                   </div>
 
-                  <div className="chat-bubble">{message.content}</div>
+                  <div className="chat-bubble">
+                    <div className="chat-bubble-text">{message.content}</div>
+
+                    {message.rows &&
+                      message.rows.length > 0 &&
+                      !(
+                        message.rows.length === 1 &&
+                        Object.keys(message.rows[0]).length === 1
+                      ) && (
+                        <div className="chat-inline-result">
+                          <div className="sql-table-scroll">
+                            <table className="sql-result-table">
+                              <thead>
+                                <tr>
+                                  {(message.columns?.length
+                                    ? message.columns
+                                    : Object.keys(message.rows[0])
+                                  ).map((col) => (
+                                    <th key={col}>{col}</th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {message.rows.slice(0, 8).map((row, rIdx) => (
+                                  <tr key={rIdx}>
+                                    {(message.columns?.length
+                                      ? message.columns
+                                      : Object.keys(message.rows[0])
+                                    ).map((col) => (
+                                      <td key={col}>
+                                        {row[col] === null ||
+                                        row[col] === undefined
+                                          ? "NULL"
+                                          : String(row[col])}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          {message.rows.length > 8 && (
+                            <small className="chat-inline-more">
+                              Showing 8 of {message.rows.length} rows — see Query
+                              Analysis panel for full table &amp; CSV export.
+                            </small>
+                          )}
+                        </div>
+                      )}
+
+                    {message.sql && (
+                      <details className="chat-sql-toggle">
+                        <summary>View SQL query</summary>
+                        <div className="chat-inline-sql">
+                          <code>{message.sql}</code>
+                        </div>
+                      </details>
+                    )}
+
+                    {message.followups && message.followups.length > 0 && (
+                      <div className="chat-followup-chips">
+                        {message.followups.map((item, fIdx) => (
+                          <button
+                            key={fIdx}
+                            type="button"
+                            className="chat-followup-chip"
+                            disabled={sending}
+                            onClick={() => sendMessage(item.prompt)}
+                          >
+                            <span>→</span> {item.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
@@ -1365,7 +1462,7 @@ function RunExperiment({
 
             <button
               className="send-button"
-              onClick={sendMessage}
+              onClick={() => sendMessage()}
               disabled={sending || !input.trim()}
             >
               {sending ? "..." : "Send →"}

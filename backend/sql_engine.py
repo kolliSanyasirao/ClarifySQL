@@ -87,6 +87,7 @@ class SqlExecutionResult:
     clauses: list[str]
     truncated: bool
     error: str | None
+    normalized_sql: str | None = None
 
 
 def strip_sql_fences(sql: str) -> str:
@@ -186,7 +187,97 @@ def detect_sql_clauses(tree: exp.Expression) -> list[str]:
     return clauses
 
 
-def validate_analytical_sql(sql: str) -> tuple[str | None, list[str], str | None]:
+def _collect_db_column_names(db_path: Path) -> set[str]:
+    """Read all existing table column names (lowercase) from a SQLite database."""
+    cols: set[str] = set()
+    if not db_path.exists():
+        return cols
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            tables = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            ]
+            for tbl in tables:
+                q_tbl = '"' + tbl.replace('"', '""') + '"'
+                for row in conn.execute(f"PRAGMA table_info({q_tbl})").fetchall():
+                    if row[1]:
+                        cols.add(str(row[1]).lower())
+    except Exception:
+        pass
+    return cols
+
+
+def _normalize_double_quoted_literals(
+    tree: exp.Expression,
+    known_columns: set[str],
+) -> exp.Expression:
+    """Convert MySQL/legacy double-quoted string literals (e.g. LIKE "%sai%") to SQLite single quotes.
+
+    Only rewrites unprefixed double-quoted tokens used in LIKE/GLOB patterns or on
+    the value side of comparisons (=, !=, IN) when they do NOT match any real column
+    name in the database. Real column typos in SELECT / GROUP BY still raise errors
+    for 1-shot SQL self-repair.
+    """
+    alias_names = {
+        (alias.alias or "").lower()
+        for alias in tree.find_all(exp.Alias)
+        if alias.alias
+    }
+    valid_identifiers = known_columns | alias_names
+
+    def _is_quoted_literal_candidate(node: exp.Expression | None) -> bool:
+        if not isinstance(node, exp.Column):
+            return False
+        if node.table or node.db or node.catalog:
+            return False
+        ident = node.this
+        if not isinstance(ident, exp.Identifier) or not ident.quoted:
+            return False
+        raw = str(ident.this or "")
+        return raw.lower() not in valid_identifiers
+
+    # 1. LIKE / ILIKE / GLOB pattern expressions (e.g. Name LIKE "%sai%")
+    for like_cls in (exp.Like, exp.ILike, exp.Glob):
+        for node in list(tree.find_all(like_cls)):
+            pattern = node.args.get("expression")
+            if _is_quoted_literal_candidate(pattern):
+                node.set("expression", exp.Literal.string(str(pattern.this.this)))
+
+    # 2. Equality / inequality comparisons (e.g. Branch_Stream = "CIC")
+    for cmp_cls in (exp.EQ, exp.NEQ):
+        for node in list(tree.find_all(cmp_cls)):
+            left = node.args.get("this")
+            right = node.args.get("expression")
+            if _is_quoted_literal_candidate(right) and not _is_quoted_literal_candidate(left):
+                node.set("expression", exp.Literal.string(str(right.this.this)))
+            elif _is_quoted_literal_candidate(left) and not _is_quoted_literal_candidate(right):
+                node.set("this", exp.Literal.string(str(left.this.this)))
+
+    # 3. IN (...) lists (e.g. Branch_Stream IN ("CIC", "CSM"))
+    for in_node in list(tree.find_all(exp.In)):
+        new_exprs = []
+        changed = False
+        for item in in_node.args.get("expressions") or []:
+            if _is_quoted_literal_candidate(item):
+                new_exprs.append(exp.Literal.string(str(item.this.this)))
+                changed = True
+            else:
+                new_exprs.append(item)
+        if changed:
+            in_node.set("expressions", new_exprs)
+
+    return tree
+
+
+def validate_analytical_sql(
+    sql: str,
+    known_columns: set[str] | None = None,
+) -> tuple[str | None, list[str], str | None]:
     """Validate that SQL is a single read-only analytical SQLite query.
 
     Returns:
@@ -234,8 +325,16 @@ def validate_analytical_sql(sql: str) -> tuple[str | None, list[str], str | None
                 f"Disallowed SQL operation '{type(node).__name__}'. Only read-only queries are permitted.",
             )
 
+    normalized_out = body_no_trailing
+    if known_columns is not None:
+        before_sql = root.sql(dialect="sqlite")
+        _normalize_double_quoted_literals(root, known_columns)
+        after_sql = root.sql(dialect="sqlite")
+        if after_sql != before_sql:
+            normalized_out = after_sql
+
     clauses = detect_sql_clauses(root)
-    return body_no_trailing, clauses, None
+    return normalized_out, clauses, None
 
 
 def execute_analytical_sql(
@@ -245,7 +344,10 @@ def execute_analytical_sql(
     timeout_seconds: float = 5.0,
 ) -> SqlExecutionResult:
     """Validate and safely execute a read-only analytical query on a SQLite DB."""
-    normalized_sql, clauses, validation_error = validate_analytical_sql(sql)
+    known_columns = _collect_db_column_names(db_path) if db_path.exists() else None
+    normalized_sql, clauses, validation_error = validate_analytical_sql(
+        sql, known_columns=known_columns
+    )
     if validation_error or not normalized_sql:
         return SqlExecutionResult(
             rows=None,
@@ -325,6 +427,7 @@ def execute_analytical_sql(
             clauses=clauses,
             truncated=truncated,
             error=None,
+            normalized_sql=normalized_sql,
         )
 
     except sqlite3.OperationalError as exc:

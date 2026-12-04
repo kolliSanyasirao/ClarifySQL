@@ -436,3 +436,158 @@ def test_extract_json_and_sql_robustness():
     xiyan_out = '```sql\nSELECT "Branch_Stream", AVG("Overall_CGPA") FROM "Sheet3" GROUP BY "Branch_Stream";\n```'
     sql = extract_sql_from_response(xiyan_out)
     assert sql == 'SELECT "Branch_Stream", AVG("Overall_CGPA") FROM "Sheet3" GROUP BY "Branch_Stream"'
+
+
+def test_double_quoted_string_literals_normalized(isolated_client):
+    client, _ = isolated_client
+
+    csv_bytes = (
+        "Name,Branch_Stream,Overall_CGPA\n"
+        "Sai Teja,CIC,9.1\n"
+        "Sainath,CSM,8.2\n"
+        "Asha,CSD,8.9\n"
+    ).encode("utf-8")
+    up = client.post(
+        "/api/datasets/upload",
+        data={"name": "Quote Test"},
+        files=[("files", ("Sheet3.csv", csv_bytes, "text/csv"))],
+    )
+    assert up.status_code == 201
+    db_id = up.json()["db_id"]
+
+    # Double-quoted LIKE pattern (as XiYanSQL sometimes emits)
+    r1 = client.post(
+        "/api/sql/execute",
+        json={
+            "database": db_id,
+            "sql": 'SELECT COUNT(*) AS cnt FROM Sheet3 WHERE Name LIKE "%sai%"',
+        },
+    )
+    assert r1.status_code == 200, r1.text
+    assert r1.json()["rows"] == [{"cnt": 2}]
+
+    # Double-quoted equality & IN string literals
+    r2 = client.post(
+        "/api/sql/execute",
+        json={
+            "database": db_id,
+            "sql": 'SELECT Name FROM Sheet3 WHERE Branch_Stream IN ("CIC", "CSM") AND Name != "Sainath"',
+        },
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["rows"] == [{"Name": "Sai Teja"}]
+
+
+def test_database_overview_and_interactive_followups(isolated_client, monkeypatch):
+    client, _ = isolated_client
+
+    csv_bytes = (
+        "Name,Branch_Stream,Overall_CGPA\n"
+        "Sai Teja,CIC,9.1\n"
+        "Sainath,CSM,8.2\n"
+        "Asha,CSD,8.9\n"
+        "Kiran,CIC,7.8\n"
+    ).encode("utf-8")
+    up = client.post(
+        "/api/datasets/upload",
+        data={"name": "DeltaX"},
+        files=[("files", ("Sheet3.csv", csv_bytes, "text/csv"))],
+    )
+    assert up.status_code == 201
+    db_id = up.json()["db_id"]
+
+    # 1. Database overview in plain English (no LLM call needed)
+    ov = client.post(
+        "/api/chat",
+        json={"message": "explain this database", "database": db_id, "history": []},
+    )
+    assert ov.status_code == 200
+    ov_data = ov.json()
+    assert ov_data["state"] == "overview"
+    assert "DeltaX" in ov_data["message"]
+    assert "4 total records" in ov_data["message"]
+    assert len(ov_data["followups"]) >= 2
+
+    # 2. Count query -> natural narrative + clickable "List all details of these 2 people"
+    def fake_sql(messages, config=None, temperature=0.05, max_tokens=1024):
+        prompt_text = messages[0]["content"]
+        if "List all details" in prompt_text:
+            return (
+                "SELECT * FROM Sheet3 WHERE Name LIKE '%sai%'",
+                "local",
+                "XiYanSQL-QwenCoder-3B-2504",
+            )
+        return (
+            "SELECT COUNT(*) FROM Sheet3 WHERE Name LIKE '%sai%'",
+            "local",
+            "XiYanSQL-QwenCoder-3B-2504",
+        )
+
+    monkeypatch.setattr(app_module, "call_sql_model", fake_sql)
+
+    r1 = client.post(
+        "/api/chat",
+        json={
+            "message": "how many of people name contain sai",
+            "database": db_id,
+            "history": [],
+        },
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert "2 people" in d1["message"]
+    assert "50.0%" in d1["message"]
+    assert any("List all details of these 2 people" in f["label"] for f in d1["followups"])
+
+    # 3. User replies "yes" -> BRT automatically executes the suggested list query!
+    history = [
+        {"role": "user", "content": "how many of people name contain sai"},
+        {
+            "role": "assistant",
+            "stage": d1["stage"],
+            "content": d1["message"],
+            "sql": d1["sql"],
+            "followups": d1["followups"],
+        },
+    ]
+    r2 = client.post(
+        "/api/chat",
+        json={"message": "yes", "database": db_id, "history": history},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["stage"] == "SQL"
+    assert len(d2["rows"]) == 2
+    assert {row["Name"] for row in d2["rows"]} == {"Sai Teja", "Sainath"}
+
+
+def test_local_model_switcher_and_persistence(isolated_client, tmp_path: Path, monkeypatch):
+    client, _ = isolated_client
+    settings_file = tmp_path / "llm_settings.json"
+    monkeypatch.setenv("CLARIFYSQL_LLM_SETTINGS", str(settings_file))
+
+    # Select custom local Ollama model at runtime
+    sel = client.post(
+        "/api/models/select",
+        json={
+            "provider": "local",
+            "base_url": "http://host.docker.internal:11434/v1",
+            "model": "qwen2.5-coder:3b",
+        },
+    )
+    assert sel.status_code == 200, sel.text
+    assert sel.json()["selected"]["local_model"] == "qwen2.5-coder:3b"
+    assert settings_file.is_file()
+
+    # Reject invalid URL scheme
+    bad = client.post(
+        "/api/models/select",
+        json={"provider": "local", "base_url": "ftp://evil/v1", "model": "foo"},
+    )
+    assert bad.status_code == 400
+
+    # Reset back to default
+    rst = client.post("/api/models/reset")
+    assert rst.status_code == 200
+    assert rst.json()["reset"] is True
+    assert not settings_file.exists()

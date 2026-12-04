@@ -46,6 +46,14 @@ try:
         build_xiyansql_repair_messages,
         call_sql_model,
         check_llm_health,
+        discover_local_models,
+        reset_runtime_llm_override,
+        save_runtime_llm_override,
+    )
+    from backend.response_narrator import (
+        build_database_overview,
+        is_database_overview_question,
+        narrate_sql_result,
     )
     from backend.sql_engine import execute_analytical_sql
 except ImportError:
@@ -65,6 +73,14 @@ except ImportError:
         build_xiyansql_repair_messages,
         call_sql_model,
         check_llm_health,
+        discover_local_models,
+        reset_runtime_llm_override,
+        save_runtime_llm_override,
+    )
+    from response_narrator import (  # type: ignore
+        build_database_overview,
+        is_database_overview_question,
+        narrate_sql_result,
     )
     from sql_engine import execute_analytical_sql  # type: ignore
 
@@ -181,6 +197,12 @@ class SqlExecuteRequest(BaseModel):
     database: str
     sql: str
     max_rows: int = Field(default=500, ge=1, le=2000)
+
+
+class ModelSelectRequest(BaseModel):
+    provider: str = "local"
+    base_url: str | None = None
+    model: str | None = None
 
 
 # ---------------------------------------------------------
@@ -786,16 +808,51 @@ def chat(request: ChatRequest):
 
     assert selected_schema is not None and selected_db_id is not None and selected_db_path is not None
 
+    # Resolve friendly display name for natural-language narration
+    selected_display_name = selected_db_id
+    if selected_source == "uploaded":
+        for meta in dataset_manager.list_datasets():
+            if meta.get("db_id") == selected_db_id:
+                selected_display_name = meta.get("display_name") or selected_db_id
+                break
+
+    llm_cfg = LlmConfig.from_env()
+    active_model_name = (
+        llm_cfg.gemini_model if llm_cfg.provider == "gemini" else llm_cfg.local_model
+    )
+
+    # 3b. Conversational Database Overview ("explain this database", "what is in this dataset?")
+    if is_database_overview_question(user_message):
+        overview = build_database_overview(
+            schema=selected_schema,
+            db_path=selected_db_path,
+            display_name=selected_display_name,
+        )
+        return {
+            "stage": "SCHEMA",
+            "state": "overview",
+            "database": selected_db_id,
+            "dataset_source": selected_source,
+            "message": overview["message"],
+            "followups": overview["followups"],
+            "reason": "Database overview generated from live schema and statistics.",
+            "clarification": None,
+            "sql": None,
+            "rows": None,
+            "columns": [],
+            "clauses": [],
+            "truncated": False,
+            "repaired": False,
+            "provider": llm_cfg.provider,
+            "model": active_model_name,
+            "candidate_databases": candidate_ids,
+        }
+
     # 4. Stage 1: Schema-Grounded JID / SCG / BRT Clarification Analysis
     decision = analyze_intent_and_clarification(
         user_message=user_message,
         schema=selected_schema,
         history=request.history,
-    )
-
-    llm_cfg = LlmConfig.from_env()
-    active_model_name = (
-        llm_cfg.gemini_model if llm_cfg.provider == "gemini" else llm_cfg.local_model
     )
 
     if decision.should_clarify and decision.clarification_question:
@@ -805,6 +862,7 @@ def chat(request: ChatRequest):
             "database": selected_db_id,
             "dataset_source": selected_source,
             "message": decision.clarification_question,
+            "followups": [],
             "reason": decision.reason,
             "clarification": decision.clarification_question,
             "sql": None,
@@ -893,34 +951,38 @@ def chat(request: ChatRequest):
             )
             sql = None
         else:
+            if exec_res.normalized_sql:
+                sql = exec_res.normalized_sql
             rows = exec_res.rows
             columns = exec_res.columns
             clauses = exec_res.clauses
             truncated = exec_res.truncated
 
-    # 8. Compose UI stage and final message
+    # 8. Compose UI stage, natural-language answer, and interactive follow-ups
+    followups: list[dict[str, str]] = []
     if state == "ambiguous":
         stage = "CLARIFY"
         message = clarification or "I need one clarification before generating SQL."
     elif state == "unanswerable":
         stage = "SCG"
         message = reason or "This request cannot be answered from the available schema."
+        followups = [{"label": "Explain this database", "prompt": "Explain this database"}]
     elif state == "answerable":
         stage = "SQL"
         if rows is None:
             message = "I understood the request, but no database result was produced."
-        elif len(rows) == 0:
-            message = (
-                f"Validated and executed the SQL against {selected_db_id}, "
-                "but no matching rows were found."
-            )
         else:
-            clause_note = f" ({', '.join(clauses)})" if clauses else ""
-            trunc_note = " (showing first 500 rows)" if truncated else ""
-            message = (
-                f"Executed validated SQL against {selected_db_id}{clause_note} — "
-                f"returned {len(rows)} row{'s' if len(rows) != 1 else ''}{trunc_note}."
+            narration = narrate_sql_result(
+                user_message=user_message,
+                sql=sql or "",
+                clauses=clauses,
+                rows=rows,
+                columns=columns,
+                schema=selected_schema,
+                display_name=selected_display_name,
             )
+            message = narration["message"]
+            followups = narration["followups"]
     else:
         stage = "JID"
         message = reason or "I could not confidently determine the intent."
@@ -931,6 +993,7 @@ def chat(request: ChatRequest):
         "database": selected_db_id,
         "dataset_source": selected_source,
         "message": message,
+        "followups": followups,
         "reason": reason,
         "clarification": clarification,
         "sql": sql,
@@ -946,7 +1009,7 @@ def chat(request: ChatRequest):
 
 
 # ---------------------------------------------------------
-# Health & Status
+# Health, Status & Local Model Switcher
 # ---------------------------------------------------------
 
 @app.get("/api/status")
@@ -964,10 +1027,63 @@ def status():
         "llm": llm_health["model"],
         "model": llm_health["model"],
         "provider": llm_health["provider"],
+        "base_url": llm_health.get("base_url"),
         "connected": llm_health["connected"],
         "status": llm_health["status"],
         "detail": llm_health["detail"],
         "supported_clauses": SUPPORTED_CLAUSES,
+    }
+
+
+@app.get("/api/models")
+def list_available_models(base_url: str | None = None):
+    """Discover available local models (bundled llama.cpp, Ollama, LM Studio, custom URL, GGUFs)."""
+    return discover_local_models(extra_base_url=base_url)
+
+
+@app.post("/api/models/select")
+def select_model(request: ModelSelectRequest):
+    """Switch the active LLM model/endpoint at runtime without restarting Docker."""
+    provider = (request.provider or "local").strip().lower()
+    if provider == "gemini":
+        cfg = LlmConfig.from_env()
+        if not cfg.gemini_api_key:
+            raise HTTPException(
+                status_code=400,
+                detail="GEMINI_API_KEY is not configured in this environment.",
+            )
+        try:
+            saved = save_runtime_llm_override(
+                provider="gemini",
+                gemini_model=request.model or cfg.gemini_model,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        if not request.model or not request.model.strip():
+            raise HTTPException(status_code=400, detail="Model name is required.")
+        try:
+            saved = save_runtime_llm_override(
+                provider=provider,
+                local_base_url=request.base_url or LlmConfig.from_env().local_base_url,
+                local_model=request.model.strip(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {
+        "selected": saved,
+        "health": check_llm_health(),
+    }
+
+
+@app.post("/api/models/reset")
+def reset_model():
+    """Reset active model selection back to environment defaults."""
+    reset_runtime_llm_override()
+    return {
+        "reset": True,
+        "health": check_llm_health(),
     }
 
 
